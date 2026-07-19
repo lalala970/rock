@@ -1085,6 +1085,7 @@
       statusBox.className = 'section running';
       const phaseLabels = {
         quick: '正在快速寻找长路径',
+        repair: '正在重排路径补齐最后一格',
         complete: '正在限时尝试全覆盖',
         longest: '正在继续改进当前路径',
       };
@@ -1096,7 +1097,8 @@
       statesValue.textContent = formatNumber(message.states);
       const speed = message.elapsed > 0 ? Math.round(message.states / message.elapsed) : 0;
       speedValue.textContent = `${formatNumber(speed)} /秒`;
-      bestValue.textContent = `${message.bestLength} / ${message.total}`;
+      const boardTotal = message.boardTotal || message.total;
+      bestValue.textContent = `${message.bestLength} / ${boardTotal}`;
       elapsedValue.textContent = `${message.elapsed.toFixed(1)} 秒`;
 
       if (message.bestPath) {
@@ -1106,10 +1108,14 @@
 
       const phaseNotes = {
         quick: `正在用多种搜索顺序快速建立高质量路径，目标接近 ${message.total} 个可用格。`,
+        repair: '正在保留路径前段并重新搜索后段，以接入最后遗漏的格子。',
         complete: `正在限时检查是否能覆盖全部 ${message.total} 个可用格，同时保留此前找到的最佳路径。`,
         longest: '正在尝试超过当前最佳长度；增加总搜索时间可能继续改进结果。',
       };
-      resultNote.textContent = phaseNotes[message.phase] || '正在搜索合法路径。';
+      const unreachableNote = boardTotal > message.total
+        ? ` 棋盘另有 ${boardTotal - message.total} 个开放格与起点不连通，已排除出搜索。`
+        : '';
+      resultNote.textContent = (phaseNotes[message.phase] || '正在搜索合法路径。') + unreachableNote;
     }
 
     function finishCalculation(message) {
@@ -1126,14 +1132,24 @@
       bestValue.textContent = `${message.path.length} / ${message.total}`;
       elapsedValue.textContent = `${message.elapsed.toFixed(2)} 秒`;
 
+      const unreachableCount = Math.max(
+        0,
+        message.total - (message.reachableTotal || message.total),
+      );
       if (message.exact) {
         statusText.textContent = `计算完成：最长路径为 ${message.path.length} 格`;
-        resultNote.textContent = message.fullCoverage
-          ? '已找到覆盖全部可用格的完整路径。'
-          : '已完成搜索并证明当前路径是严格的最长路径。';
+        resultNote.textContent = unreachableCount > 0
+          ? `已覆盖起点所在连通区域；另有 ${unreachableCount} 个开放格与起点不连通，无法到达。`
+          : message.fullCoverage
+            ? '已找到覆盖全部可用格的完整路径。'
+            : '已完成搜索并证明当前路径是严格的最长路径。';
       } else {
-        statusText.textContent = `限时完成：当前最佳为 ${message.path.length} 格`;
-        resultNote.textContent = '这是规定时间内找到的最佳路径，尚未证明为全局最优。增加搜索时间可能得到更长路径。';
+        statusText.textContent = message.stagnated
+          ? `停滞结束：当前最佳为 ${message.path.length} 格`
+          : `限时完成：当前最佳为 ${message.path.length} 格`;
+        resultNote.textContent = message.stagnated
+          ? '大棋盘在一段时间内没有找到更长路径，已提前结束无收益回溯；当前结果尚未证明为全局最优。'
+          : '这是规定时间内找到的最佳路径，尚未证明为全局最优。增加搜索时间可能得到更长路径。';
       }
 
       renderBoard();
@@ -1671,8 +1687,30 @@
         const indexByGrid = new Int16Array(rows * cols);
         indexByGrid.fill(-1);
 
+        const boardTotal = blocked.reduce((count, value) => count + (value ? 0 : 1), 0);
+        const reachableGrid = new Uint8Array(rows * cols);
+        const gridQueue = [];
+        if (!blocked[startGrid]) {
+          reachableGrid[startGrid] = 1;
+          gridQueue.push(startGrid);
+        }
+        for (let cursor = 0; cursor < gridQueue.length; cursor += 1) {
+          const grid = gridQueue[cursor];
+          const row = Math.floor(grid / cols);
+          const col = grid % cols;
+          for (const [dr, dc] of directions) {
+            const nextRow = row + dr;
+            const nextCol = col + dc;
+            if (nextRow < 0 || nextRow >= rows || nextCol < 0 || nextCol >= cols) continue;
+            const nextGrid = nextRow * cols + nextCol;
+            if (blocked[nextGrid] || reachableGrid[nextGrid]) continue;
+            reachableGrid[nextGrid] = 1;
+            gridQueue.push(nextGrid);
+          }
+        }
+
         for (let grid = 0; grid < rows * cols; grid += 1) {
-          if (!blocked[grid]) {
+          if (reachableGrid[grid]) {
             indexByGrid[grid] = cells.length;
             cells.push(grid);
           }
@@ -1731,7 +1769,22 @@
         let phaseDeadline = overallDeadline;
         let completeInterrupted = false;
         let randomState = 0x12345678;
+        let lastBestAt = searchStartedAt;
+        let stagnated = false;
+        const stagnationLimit = total >= 256
+          ? Math.min(1500, Math.max(600, longestSeconds * 1000 * 0.2))
+          : Number.POSITIVE_INFINITY;
         const failed = new Set();
+        const sparseBoard = isSparseBoard();
+        const largeBoard = total >= 64;
+        const useAdjacentSeed = sparseBoard || total < boardTotal;
+        const sparseObstacleStats = getSparseObstacleStats();
+        const sparseRepairGap = Math.min(
+          64,
+          Math.max(24, sparseObstacleStats.holes * 3),
+        );
+        let lastInsertionAttemptState = -256;
+        let lastInsertionAttemptLength = 0;
 
         function moves(position, visited) {
           const result = [];
@@ -1796,7 +1849,39 @@
         }
 
         function updateBest() {
-          if (path.length > bestPath.length) bestPath = path.slice();
+          if (path.length > bestPath.length) {
+            bestPath = path.slice();
+            lastBestAt = performance.now();
+          }
+          if (
+            largeBoard
+            && bestPath.length < total
+            && path.length >= total - sparseRepairGap
+            && (
+              path.length > lastInsertionAttemptLength
+              || states - lastInsertionAttemptState >= 1024
+            )
+          ) {
+            lastInsertionAttemptState = states;
+            lastInsertionAttemptLength = Math.max(lastInsertionAttemptLength, path.length);
+            const insertionBudget = path.length >= total - 2 ? 150 : 40;
+            const insertionDeadline = Math.min(phaseDeadline, performance.now() + insertionBudget);
+            const expanded = improveByInsertion(path, insertionDeadline);
+            if (expanded.length > bestPath.length) {
+              bestPath = expanded;
+              lastBestAt = performance.now();
+            }
+          }
+        }
+
+        function deadlineReached(deadline) {
+          const now = performance.now();
+          if (now >= deadline) return true;
+          if (bestPath.length < total && now - lastBestAt >= stagnationLimit) {
+            stagnated = true;
+            return true;
+          }
+          return false;
         }
 
         function sendProgress(force = false) {
@@ -1813,6 +1898,7 @@
             elapsed: (now - startedAt) / 1000,
             phaseElapsed: (now - phaseStartedAt) / 1000,
             limitSeconds: longestSeconds,
+            boardTotal,
           });
           if (includePath) lastSentBest = bestPath.length;
           lastProgressAt = now;
@@ -1826,8 +1912,9 @@
 
         function searchComplete(position, visited) {
           tick();
+          if (bestPath.length === total) return true;
           if (visited === allMask) return true;
-          if ((states & 1023) === 0 && performance.now() >= phaseDeadline) {
+          if ((states & 1023) === 0 && deadlineReached(phaseDeadline)) {
             completeInterrupted = true;
             return false;
           }
@@ -1866,11 +1953,279 @@
           return (randomState >>> 0) / 4294967296;
         }
 
+        function isSparseBoard() {
+          if (total < 64) return false;
+
+          let minRow = rows;
+          let maxRow = -1;
+          let minCol = cols;
+          let maxCol = -1;
+          for (const grid of cells) {
+            const row = Math.floor(grid / cols);
+            const col = grid % cols;
+            minRow = Math.min(minRow, row);
+            maxRow = Math.max(maxRow, row);
+            minCol = Math.min(minCol, col);
+            maxCol = Math.max(maxCol, col);
+          }
+
+          const boundingArea = (maxRow - minRow + 1) * (maxCol - minCol + 1);
+          return (boundingArea - total) / boundingArea <= 0.12;
+        }
+
+        function getSparseObstacleStats() {
+          let minRow = rows;
+          let maxRow = -1;
+          let minCol = cols;
+          let maxCol = -1;
+          for (const grid of cells) {
+            const row = Math.floor(grid / cols);
+            const col = grid % cols;
+            minRow = Math.min(minRow, row);
+            maxRow = Math.max(maxRow, row);
+            minCol = Math.min(minCol, col);
+            maxCol = Math.max(maxCol, col);
+          }
+          const boundingArea = (maxRow - minRow + 1) * (maxCol - minCol + 1);
+          const holes = Math.max(0, boundingArea - total);
+          const obstacleColumns = new Set();
+          for (let row = minRow; row <= maxRow; row += 1) {
+            for (let col = minCol; col <= maxCol; col += 1) {
+              if (blocked[row * cols + col]) obstacleColumns.add(col);
+            }
+          }
+          return { holes, columnCount: obstacleColumns.size };
+        }
+
+        function seedWithAdjacentPaths(stageDeadline) {
+          // A nearly empty rectangle usually has a near-Hamiltonian path made
+          // only of adjacent moves.  Build that cheap degree-4 path first,
+          // then let the full rook-ray search improve the final few cells.
+          let nearCoverageStartedAt = 0;
+          while (performance.now() < stageDeadline && bestPath.length < total) {
+            const trial = [start];
+            let visited = bits[start];
+            const seenEndpoints = new Set();
+            let rotations = 0;
+
+            while (performance.now() < stageDeadline) {
+              const endpoint = trial[trial.length - 1];
+              let available = neighbours[endpoint] & ~visited;
+              const candidates = [];
+
+              while (available) {
+                const bit = available & -available;
+                available ^= bit;
+                const target = bitIndex.get(bit);
+                let degreeMask = neighbours[target] & ~visited;
+                let degree = 0;
+                while (degreeMask) {
+                  degreeMask &= degreeMask - 1n;
+                  degree += 1;
+                }
+                candidates.push({ target, degree, tieBreaker: nextRandom() });
+              }
+
+              if (candidates.length) {
+                candidates.sort((a, b) => a.degree - b.degree || a.tieBreaker - b.tieBreaker);
+                const target = candidates[0].target;
+                trial.push(target);
+                visited |= bits[target];
+                states += 1;
+                rotations = 0;
+                seenEndpoints.clear();
+                continue;
+              }
+
+              const positions = new Int32Array(total);
+              positions.fill(-1);
+              for (let index = 0; index < trial.length; index += 1) {
+                positions[trial[index]] = index;
+              }
+
+              let pivotMask = neighbours[endpoint];
+              const rotationOptions = [];
+              while (pivotMask) {
+                const bit = pivotMask & -pivotMask;
+                pivotMask ^= bit;
+                const pivot = bitIndex.get(bit);
+                const pivotIndex = positions[pivot];
+                if (pivotIndex < 0 || pivotIndex >= trial.length - 2) continue;
+                const newEndpoint = trial[pivotIndex + 1];
+                if (seenEndpoints.has(newEndpoint)) continue;
+
+                let degreeMask = neighbours[newEndpoint] & ~visited;
+                let degree = 0;
+                while (degreeMask) {
+                  degreeMask &= degreeMask - 1n;
+                  degree += 1;
+                }
+                rotationOptions.push({
+                  degree,
+                  tieBreaker: nextRandom(),
+                  pivotIndex,
+                  newEndpoint,
+                });
+              }
+
+              if (!rotationOptions.length || rotations >= total) break;
+              rotationOptions.sort((a, b) => b.degree - a.degree || a.tieBreaker - b.tieBreaker);
+              const choice = rotationOptions[0];
+              const reversedTail = trial.slice(choice.pivotIndex + 1).reverse();
+              trial.splice(choice.pivotIndex + 1, reversedTail.length, ...reversedTail);
+              seenEndpoints.add(choice.newEndpoint);
+              rotations += 1;
+              states += 1;
+            }
+
+            if (
+              trial.length > bestPath.length
+              || trial.length > lastInsertionAttemptLength
+              || (
+                trial.length >= total - sparseRepairGap
+                && states - lastInsertionAttemptState >= 1024
+              )
+            ) {
+              path = trial.slice();
+              updateBest();
+              sendProgress(true);
+            }
+            if (bestPath.length >= total) return;
+            if (bestPath.length === total - 1) {
+              if (!nearCoverageStartedAt) nearCoverageStartedAt = performance.now();
+              if (performance.now() - nearCoverageStartedAt >= 120) return;
+            }
+          }
+        }
+
+        function pathIsLegal(candidate) {
+          const seen = new Uint8Array(total);
+
+          for (let step = 0; step < candidate.length; step += 1) {
+            const target = candidate[step];
+            if (target < 0 || target >= total || seen[target]) return false;
+
+            if (step > 0) {
+              const fromGrid = cells[candidate[step - 1]];
+              const toGrid = cells[target];
+              const fromRow = Math.floor(fromGrid / cols);
+              const fromCol = fromGrid % cols;
+              const toRow = Math.floor(toGrid / cols);
+              const toCol = toGrid % cols;
+              if (fromRow !== toRow && fromCol !== toCol) return false;
+
+              const dr = Math.sign(toRow - fromRow);
+              const dc = Math.sign(toCol - fromCol);
+              for (
+                let row = fromRow + dr, col = fromCol + dc;
+                row !== toRow || col !== toCol;
+                row += dr, col += dc
+              ) {
+                const middle = indexByGrid[row * cols + col];
+                if (middle < 0 || seen[middle]) return false;
+              }
+            }
+            seen[target] = 1;
+          }
+          return true;
+        }
+
+        function improveByInsertion(sourcePath, stageDeadline) {
+          let improved = sourcePath.slice();
+          const used = new Uint8Array(total);
+          for (const cell of improved) used[cell] = 1;
+
+          let changed = true;
+          while (changed && improved.length < total && performance.now() < stageDeadline) {
+            changed = false;
+            for (let target = 0; target < total && !changed; target += 1) {
+              if (used[target]) continue;
+              for (let after = 0; after < improved.length; after += 1) {
+                if (performance.now() >= stageDeadline) return improved;
+                const candidate = improved.slice();
+                candidate.splice(after + 1, 0, target);
+                if (!pathIsLegal(candidate)) continue;
+                improved = candidate;
+                used[target] = 1;
+                states += 1;
+                changed = true;
+                break;
+              }
+            }
+          }
+          return improved;
+        }
+
+        function repairBestSuffix(stageDeadline) {
+          if (bestPath.length !== total - 1) return false;
+
+          const originalBest = bestPath.slice();
+          // Scan every eight cells on ordinary boards.  Solvable suffixes can
+          // exist in a narrow range (for example cuts 216 or 320), so a coarse
+          // percentage step may jump over the only inexpensive repair point.
+          // Very large boards still scale the step to cap the candidate count.
+          const step = Math.max(8, Math.floor(total / 50));
+          const cuts = [];
+          const cutSet = new Set();
+          const addCut = (cut) => {
+            if (cut < 8 || cut >= originalBest.length || cutSet.has(cut)) return;
+            cutSet.add(cut);
+            cuts.push(cut);
+          };
+
+          // Long repaired suffixes are often much easier than short ones:
+          // the unvisited cells reconnect only after a large path section is
+          // released.  Try useful ratios and their neighbours before the
+          // exhaustive ascending scan.
+          const preferredRatios = sparseObstacleStats.columnCount > 1
+            ? [0.86, 0.80, 0.90, 0.60, 0.55, 0.70, 0.50]
+            : sparseObstacleStats.holes >= 8
+              ? [0.615, 0.60, 0.55, 0.80, 0.70, 0.90, 0.50]
+              : [0.55, 0.60, 0.80, 0.70, 0.90, 0.50, 0.86];
+          for (const ratio of preferredRatios) {
+            const anchor = Math.round((originalBest.length * ratio) / step) * step;
+            addCut(anchor);
+            addCut(anchor + step);
+            addCut(anchor - step);
+          }
+          for (let cut = 8; cut < originalBest.length; cut += step) addCut(cut);
+          addCut(originalBest.length - 1);
+          const preferredBudget = sparseObstacleStats.columnCount > 1
+            ? 500
+            : sparseObstacleStats.holes >= 8
+              ? 200
+              : 80;
+          const perCutBudget = Math.max(
+            preferredBudget,
+            (stageDeadline - performance.now()) / cuts.length,
+          );
+
+          for (const cut of cuts) {
+            if (performance.now() >= stageDeadline) break;
+            const prefixLength = originalBest.length - cut;
+            if (prefixLength < 1) continue;
+
+            path = originalBest.slice(0, prefixLength);
+            let visited = 0n;
+            for (const cell of path) visited |= bits[cell];
+            if (!connected(allMask ^ visited)) continue;
+
+            failed.clear();
+            completeInterrupted = false;
+            phaseDeadline = Math.min(stageDeadline, performance.now() + perCutBudget);
+            const completed = searchComplete(path[path.length - 1], visited);
+            if (completed && path.length === total) bestPath = path.slice();
+            if (bestPath.length === total) return true;
+          }
+          return false;
+        }
+
         function searchTarget(position, visited, targetLength, stateLimit, stageDeadline) {
           tick();
+          if (bestPath.length === total) return 1;
           if (path.length >= targetLength) return 1;
           if (states >= stateLimit) return -1;
-          if ((states & 511) === 0 && performance.now() >= stageDeadline) return -1;
+          if ((states & 511) === 0 && deadlineReached(stageDeadline)) return -1;
 
           const remaining = allMask ^ visited;
           if (!remaining) return 0;
@@ -1903,7 +2258,7 @@
           let targetLength = Math.min(total, Math.max(bestPath.length + 1, initialTarget));
           const attemptBudget = Math.max(12000, Math.min(50000, total * 420));
 
-          while (performance.now() < stageDeadline && bestPath.length < total) {
+          while (!deadlineReached(stageDeadline) && bestPath.length < total) {
             path = [start];
             const outcome = searchTarget(
               start,
@@ -1923,12 +2278,41 @@
         sendProgress(true);
         const quickDuration = Math.min(2000, Math.max(250, longestSeconds * 1000 * 0.45));
         const quickDeadline = Math.min(overallDeadline, performance.now() + quickDuration);
-        randomizedSearchUntil(quickDeadline, Math.max(1, total - 3));
+        const quickTarget = Math.max(1, total - 3);
+        if (largeBoard && useAdjacentSeed) {
+          const seedDuration = Math.min(1000, Math.max(150, longestSeconds * 1000 * 0.15));
+          const seedDeadline = Math.min(quickDeadline, performance.now() + seedDuration);
+          seedWithAdjacentPaths(seedDeadline);
+        }
+        if (
+          bestPath.length < total
+          && performance.now() < quickDeadline
+          && (!largeBoard || bestPath.length < total - 1)
+        ) {
+          randomizedSearchUntil(
+            quickDeadline,
+            quickTarget,
+          );
+        }
 
         let fullCoverage = bestPath.length === total;
         let fullCoverageProvenImpossible = false;
 
-        if (!fullCoverage && performance.now() < overallDeadline) {
+        if (
+          !fullCoverage
+          && largeBoard
+          && bestPath.length === total - 1
+          && performance.now() < overallDeadline
+        ) {
+          phase = 'repair';
+          phaseStartedAt = performance.now();
+          const repairDuration = Math.min(900, Math.max(150, longestSeconds * 1000 * 0.12));
+          const repairDeadline = Math.min(overallDeadline, phaseStartedAt + repairDuration);
+          sendProgress(true);
+          fullCoverage = repairBestSuffix(repairDeadline);
+        }
+
+        if (!fullCoverage && !deadlineReached(overallDeadline)) {
           phase = 'complete';
           phaseStartedAt = performance.now();
           const exactDuration = Math.min(1500, Math.max(200, longestSeconds * 1000 * 0.2));
@@ -1939,10 +2323,11 @@
           sendProgress(true);
           fullCoverage = searchComplete(start, bits[start]);
           fullCoverageProvenImpossible = !fullCoverage && !completeInterrupted;
-          if (fullCoverage) bestPath = path.slice();
+          if (fullCoverage && path.length === total) bestPath = path.slice();
+          fullCoverage = bestPath.length === total;
         }
 
-        if (!fullCoverage && performance.now() < overallDeadline) {
+        if (!fullCoverage && !deadlineReached(overallDeadline)) {
           phase = 'longest';
           phaseStartedAt = performance.now();
           sendProgress(true);
@@ -1951,14 +2336,18 @@
 
         fullCoverage = bestPath.length === total;
         const exact = fullCoverage || (fullCoverageProvenImpossible && bestPath.length === total - 1);
+        const coversEntireBoard = fullCoverage && total === boardTotal;
         const finishedAt = performance.now();
         self.postMessage({
           type: 'result',
           states,
-          total,
+          total: boardTotal,
+          reachableTotal: total,
           path: bestPath.map((index) => cells[index]),
           exact,
-          fullCoverage,
+          fullCoverage: coversEntireBoard,
+          reachableCoverage: fullCoverage,
+          stagnated,
           elapsed: (finishedAt - startedAt) / 1000,
         });
       };
